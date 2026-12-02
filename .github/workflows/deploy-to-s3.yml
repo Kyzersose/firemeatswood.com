@@ -3,28 +3,37 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      # Step 1: Check out the repository code
+      # fetch-depth 2 so we can diff against the previous commit for the purge
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-      # Step 2: Configure AWS Credentials
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v2
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-east-1  # Your bucket's region
 
-      # Step 3: Sync files to S3
       - name: Sync files to S3
         run: |
           aws s3 sync . s3://${{ secrets.AWS_S3_BUCKET }} \
             --delete \
+            --only-show-errors \
             --exclude "*" \
             --include "*.html" \
             --include "*.css" \
@@ -35,13 +44,59 @@ jobs:
             --include "llms.txt" \
             --include "site.webmanifest" \
             --include "favicon.ico" \
-            --include "CNAME" \
             --exclude "images/newspic.png"
 
-      # Step 4: Invalidate Cloudflare cache
+      # Purge only the URLs whose files changed in this push.
+      # Falls back to purging everything if the diff can't be computed,
+      # the workflow itself changed, or there are more than 30 URLs
+      # (Cloudflare's per-request limit).
       - name: Purge Cloudflare Cache
         run: |
-          curl -X POST "https://api.cloudflare.com/client/v4/zones/${{ secrets.CLOUDFLARE_ZONE_ID }}/purge_cache" \
-          -H "Authorization: Bearer ${{ secrets.CLOUDFLARE_API_TOKEN }}" \
-          -H "Content-Type: application/json" \
-          --data '{"purge_everything":true}'
+          HOST="firemeatswood.com"
+          API="https://api.cloudflare.com/client/v4/zones/${{ secrets.CLOUDFLARE_ZONE_ID }}/purge_cache"
+
+          purge() {
+            curl -fsS -X POST "$API" \
+              -H "Authorization: Bearer ${{ secrets.CLOUDFLARE_API_TOKEN }}" \
+              -H "Content-Type: application/json" \
+              --data "$1"
+          }
+
+          if ! CHANGED="$(git diff --name-only --diff-filter=ACDMR HEAD^ HEAD 2>/dev/null)"; then
+            echo "No previous commit to diff; purging everything"
+            purge '{"purge_everything":true}'
+            exit 0
+          fi
+
+          if echo "$CHANGED" | grep -q '^\.github/'; then
+            echo "Workflow changed; purging everything"
+            purge '{"purge_everything":true}'
+            exit 0
+          fi
+
+          URLS="$(echo "$CHANGED" \
+            | grep -E '\.(html|css|js)$|^images/|^(robots\.txt|sitemap\.xml|llms\.txt|site\.webmanifest|favicon\.ico)$' \
+            | grep -v '^images/newspic\.png$' \
+            | sed "s|^|https://$HOST/|" \
+            | sed "s|/index\.html$|/|" \
+            | sort -u)"
+
+          # index.html is served at both / and /index.html
+          if echo "$CHANGED" | grep -qx 'index.html'; then
+            URLS="$(printf '%s\nhttps://%s/index.html\n' "$URLS" "$HOST" | sort -u)"
+          fi
+
+          COUNT="$(echo "$URLS" | grep -c . || true)"
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No deployable files changed; nothing to purge"
+            exit 0
+          fi
+          if [ "$COUNT" -gt 30 ]; then
+            echo "$COUNT URLs changed; purging everything"
+            purge '{"purge_everything":true}'
+            exit 0
+          fi
+
+          echo "Purging $COUNT URL(s):"
+          echo "$URLS"
+          purge "$(echo "$URLS" | jq -R . | jq -sc '{files: .}')"
